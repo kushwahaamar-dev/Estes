@@ -195,6 +195,14 @@ _CATEGORY: dict[str, Explainer] = {
 # --- Per-rule overrides ----------------------------------------------------
 
 _RULE: dict[str, Explainer] = {
+    "ES-SCAN-INCOMPLETE-01": Explainer(
+        why=(
+            "Some files were not checked (size or count limit, unreadable or "
+            "unsafe entries), so a clean result here proves nothing about them."
+        ),
+        before_caption="Coverage gap:",
+        after_template="",
+    ),
     "ES-PRINT-CRED-01": Explainer(
         why=(
             "A `print()` call is sending what looks like a secret to stdout. "

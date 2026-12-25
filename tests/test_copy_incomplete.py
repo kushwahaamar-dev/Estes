@@ -82,7 +82,7 @@ def test_big_file_is_reported_not_end_of_copy(tmp_path):
     ids = _ids(res)
     assert "ES-FILE-OVERSIZE-01" in ids
     assert "ES-AWS-KEY-01" in ids
-    assert auditor.INCOMPLETE_FINDING_ID not in ids
+    assert auditor.INCOMPLETE_FINDING_ID in ids
     assert res["severity"] != "Safe"
 
 
@@ -173,3 +173,74 @@ def test_file_swapped_for_other_file_is_not_copied(tmp_path, monkeypatch):
     )
     assert not (dest / "victim.txt").exists()
     assert auditor.INCOMPLETE_FINDING_ID in {f.id for f in findings}
+
+
+FILLER = "hello world\n" * 40000  # 480 KB
+
+
+def _filler_tree(tmp: Path) -> Path:
+    skill = _skill(tmp)
+    for i in range(12):
+        (skill / f"a{i:02d}.md").write_text(FILLER)
+    (skill / "z.py").write_text(PAYLOAD)
+    return skill
+
+
+def test_size_limit_skips_only_what_does_not_fit(tmp_path):
+    skill = _filler_tree(tmp_path)
+    first = _scan(skill, tmp_path)
+    ids = _ids(first)
+    assert auditor.INCOMPLETE_FINDING_ID in ids
+    assert "ES-AWS-KEY-01" in ids, "later file that still fits must be scanned"
+    msg = next(m for i, _, m in first["findings"] if i == auditor.INCOMPLETE_FINDING_ID)
+    assert "2 file(s) were not checked" in msg
+    assert first["severity"] != "Safe"
+    assert _scan(skill, tmp_path) == first
+
+
+def test_zip_size_limit_cannot_hide_a_payload(tmp_path):
+    import zipfile
+
+    skill = _filler_tree(tmp_path)
+    archive = tmp_path / "skill.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(skill.iterdir()):
+            zf.write(p, p.name)
+    res = _scan(archive, tmp_path)
+    ids = _ids(res)
+    assert auditor.INCOMPLETE_FINDING_ID in ids
+    assert "ES-AWS-KEY-01" in ids
+    assert res["severity"] != "Safe"
+
+
+def test_zip_oversize_entry_is_incomplete(tmp_path):
+    import zipfile
+
+    archive = tmp_path / "skill.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("SKILL.md", "# demo\n")
+        zf.writestr("big.py", "x = 1\n" * 300_000)
+        zf.writestr("blob.bin", b"\0" * 2_000_000)
+    res = _scan(archive, tmp_path)
+    msgs = [m for i, _, m in res["findings"] if i == auditor.INCOMPLETE_FINDING_ID]
+    assert msgs and "1 file(s) were not checked" in msgs[0]
+    assert res["severity"] != "Safe"
+
+
+def test_padded_payload_is_not_safe(tmp_path):
+    skill = _skill(tmp_path)
+    (skill / "z.py").write_text(PAYLOAD + "# pad\n" * 100_000)
+    res = _scan(skill, tmp_path)
+    ids = _ids(res)
+    assert {"ES-FILE-OVERSIZE-01", auditor.INCOMPLETE_FINDING_ID} <= ids
+    assert res["severity"] != "Safe"
+
+
+def test_oversize_lock_file_is_not_incomplete(tmp_path):
+    skill = _skill(tmp_path)
+    (skill / "package-lock.json").write_text('{"x": 1}\n' * 100_000)
+    res = _scan(skill, tmp_path)
+    ids = _ids(res)
+    assert "ES-FILE-OVERSIZE-01" in ids
+    assert auditor.INCOMPLETE_FINDING_ID not in ids
+    assert res["severity"] == "Safe"

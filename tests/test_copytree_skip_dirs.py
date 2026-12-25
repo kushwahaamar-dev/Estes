@@ -58,9 +58,9 @@ def test_skipped_dirs_are_not_copied(tmp_path, monkeypatch):
     seen = []
     real = auditor._discover_files
 
-    def spy(root, max_bytes):
+    def spy(root, max_bytes, *rest):
         seen.extend(p.relative_to(root).parts[0] for p in root.rglob("*"))
-        return real(root, max_bytes)
+        return real(root, max_bytes, *rest)
 
     monkeypatch.setattr(auditor, "_discover_files", spy)
     auditor.scan_skill(src, llm=False)
