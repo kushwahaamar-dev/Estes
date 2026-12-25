@@ -1390,7 +1390,10 @@ PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80">
       }
 
       // High-severity first, then warnings, then info; preserve auditor order within ties.
-      const ranked = all.slice().sort((a, b) => (RANK[b.severity] || 0) - (RANK[a.severity] || 0));
+      const INCOMPLETE = 'ES-SCAN-INCOMPLETE-01';
+      const ranked = all.slice().sort((a, b) =>
+        (b.id === INCOMPLETE) - (a.id === INCOMPLETE) ||
+        (RANK[b.severity] || 0) - (RANK[a.severity] || 0));
       const visible = SHOWING_ALL ? ranked : ranked.slice(0, 6);
 
       const html = visible.map((f, i) => {

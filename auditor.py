@@ -26,6 +26,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import zipfile
@@ -78,6 +79,8 @@ MANIFEST_NAMES = (
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_PER_FILE_BYTES = 500 * 1024
+MAX_COPY_FILES = 20_000
+MAX_COPY_BYTES = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 30.0
 
 IGNORE_DIRECTIVE_RE = re.compile(r"(?:#|//)\s*estes\s*:\s*ignore", re.IGNORECASE)
@@ -2020,10 +2023,21 @@ def _fetch_github_zip(
 
 
 def _safe_extract(
-    zip_path: Path, dest_dir: Path, max_bytes: int
+    zip_path: Path,
+    dest_dir: Path,
+    max_bytes: int,
+    unchecked: _Unchecked | None = None,
 ) -> tuple[int, list[str]]:
-    """Extract zip_path into dest_dir, defending against traversal & bombs."""
+    """Extract zip_path into dest_dir, defending against traversal & bombs.
+
+    Entries the scanner would not read (see _is_scannable_name) are kept as
+    empty files, so the folder layout is unchanged but they use none of the
+    byte budget. A scannable entry that is skipped for any reason is added to
+    `unchecked`; an entry that does not fit in max_bytes only skips itself.
+    """
     warnings_out: list[str] = []
+    if unchecked is None:
+        unchecked = _Unchecked()
     total = 0
     per_file_cap = max_bytes // 4
     dest_resolved = dest_dir.resolve()
@@ -2033,6 +2047,11 @@ def _safe_extract(
     except zipfile.BadZipFile:
         return 0, [f"Not a valid zip: {zip_path.name}"]
 
+    def skip(name: str, reason: str) -> None:
+        if _counts_as_unchecked(name):
+            unchecked.add(reason)
+
+    overflow_noted = False
     with zf:
         for info in zf.infolist():
             name = info.filename
@@ -2040,40 +2059,368 @@ def _safe_extract(
                 continue
             if Path(name).is_absolute() or ".." in Path(name).parts:
                 warnings_out.append(f"Skipped traversal entry: {name}")
+                skip(name, "zip entries skipped as unsafe")
                 continue
             if (info.external_attr >> 28) == 0o12:
                 warnings_out.append(f"Skipped symlink entry: {name}")
+                skip(name, "zip entries skipped as unsafe")
                 continue
-            if info.file_size > per_file_cap:
+            readable = _is_scannable_name(name)
+            if readable and info.file_size > per_file_cap:
                 warnings_out.append(
                     f"Skipped oversized entry ({info.file_size} bytes): {name}"
                 )
+                skip(name, "files over the per-file size cap")
                 continue
-            if total + info.file_size > max_bytes:
-                warnings_out.append(
-                    f"Aborted extract at max_bytes={max_bytes}; "
-                    "remaining entries skipped."
-                )
-                break
+            if readable and total + info.file_size > max_bytes:
+                if not overflow_noted:
+                    warnings_out.append(
+                        f"Extract limit max_bytes={max_bytes} reached; entries "
+                        "that do not fit were skipped."
+                    )
+                    overflow_noted = True
+                skip(name, "total size limit reached")
+                continue
 
             target = (dest_dir / name).resolve()
             try:
                 target.relative_to(dest_resolved)
             except ValueError:
                 warnings_out.append(f"Skipped escape entry: {name}")
+                skip(name, "zip entries skipped as unsafe")
                 continue
 
             target.parent.mkdir(parents=True, exist_ok=True)
+            if not readable:
+                target.touch()
+                continue
             with zf.open(info) as src, target.open("wb") as dst:
                 data = src.read(per_file_cap + 1)
                 if len(data) > per_file_cap:
                     warnings_out.append(f"Skipped runtime-oversized entry: {name}")
                     target.unlink(missing_ok=True)
+                    skip(name, "files over the per-file size cap")
                     continue
                 dst.write(data)
                 total += len(data)
 
     return total, warnings_out
+
+
+def _link_finding(rel: str, reason: str) -> Finding:
+    return Finding(
+        id="ES-SYMLINK-SKIP-01",
+        severity="warning",
+        category="scan_skipped",
+        file=rel,
+        line=0,
+        message=f"Symbolic link not followed: {reason}.",
+        snippet="",
+        source="static",
+        suggested_fix="Replace the link with the file it is meant to provide.",
+    )
+
+
+def _skipped_finding(finding_id: str, rel: str, message: str, fix: str) -> Finding:
+    return Finding(
+        id=finding_id,
+        severity="warning",
+        category="scan_skipped",
+        file=rel,
+        line=0,
+        message=message,
+        snippet="",
+        source="static",
+        suggested_fix=fix,
+    )
+
+
+def _oversize_finding(rel: str, size: int) -> Finding:
+    return Finding(
+        id="ES-FILE-OVERSIZE-01",
+        severity="info",
+        category="scan_skipped",
+        file=rel,
+        line=0,
+        message=(
+            f"File skipped: {size} bytes exceeds per-file cap "
+            f"({DEFAULT_PER_FILE_BYTES})."
+        ),
+        snippet="",
+        source="static",
+        suggested_fix="",
+    )
+
+
+INCOMPLETE_FINDING_ID = "ES-SCAN-INCOMPLETE-01"
+
+# After the copy cap is hit, keep walking only this many more entries to count
+# what was left unchecked.
+_COUNT_BOUND = 200_000
+
+
+# Known lock / checksum data files. They are large, machine-generated and not
+# code, so skipping one for size does not make a scan incomplete.
+_LOCK_FILE_NAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json",
+    "cargo.lock", "poetry.lock", "pipfile.lock", "composer.lock", "go.sum",
+}
+
+
+def _is_scannable_name(rel: str) -> bool:
+    """Would the scanner read a file at this relative path?"""
+    parts = Path(rel).parts
+    return (
+        Path(rel).suffix.lower() in SCANNABLE_SUFFIXES
+        and not any(part in SKIP_DIRS for part in parts)
+    )
+
+
+def _counts_as_unchecked(rel: str) -> bool:
+    return _is_scannable_name(rel) and Path(rel).name.lower() not in _LOCK_FILE_NAMES
+
+
+@dataclass
+class _Unchecked:
+    """Scannable files that were not read, for the scan-incomplete finding."""
+
+    count: int = 0
+    exact: bool = True
+    reasons: list[str] = field(default_factory=list)
+
+    def add(self, reason: str, n: int = 1) -> None:
+        self.count += n
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+    def finding(self) -> Finding | None:
+        if not self.count:
+            return None
+        how_many = f"{self.count}" if self.exact else f"at least {self.count}"
+        return Finding(
+            id=INCOMPLETE_FINDING_ID,
+            severity="high",
+            category="scan_incomplete",
+            file="",
+            line=0,
+            message=(
+                f"Scan incomplete: {how_many} file(s) were not checked "
+                f"({'; '.join(self.reasons)}). Absence of other findings "
+                "does not mean the skill is safe."
+            ),
+            snippet="",
+            source="static",
+            suggested_fix=(
+                "Reduce the skill to the files it needs, or fix the "
+                "unreadable or oversized files, then scan again."
+            ),
+        )
+
+
+class _PlaceholderError(OSError):
+    """The filesystem could not create the sparse stand-in for an oversize file."""
+
+
+def _open_nofollow(path: str) -> int:
+    """Open path read-only without following a link in the last component."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    return os.open(path, flags)
+
+
+def _copy_regular(path: str, expected: os.stat_result, dest: Path) -> int | None:
+    """Copy path to dest from a descriptor checked after opening.
+
+    Returns the size of the source, or None when the file changed or stopped
+    being a regular file between the earlier check and the open. Oversize
+    scannable files are replaced by a sparse placeholder of the same size so
+    the normal discovery step reports them.
+    """
+    fd = _open_nofollow(path)
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or (st.st_dev, st.st_ino) != (expected.st_dev, expected.st_ino)
+        ):
+            return None
+        if st.st_size > DEFAULT_PER_FILE_BYTES:
+            with open(dest, "wb") as dst:
+                try:
+                    dst.truncate(st.st_size)
+                except OSError as exc:
+                    dest.unlink(missing_ok=True)
+                    raise _PlaceholderError(exc.errno, "placeholder failed") from exc
+            return st.st_size
+        with os.fdopen(fd, "rb", closefd=False) as src, open(dest, "wb") as dst:
+            data = src.read(DEFAULT_PER_FILE_BYTES + 1)
+            dst.write(data)
+        return st.st_size
+    finally:
+        os.close(fd)
+
+
+def _copy_skill_dir(
+    src: Path,
+    dest: Path,
+    findings_out: list[Finding],
+    unchecked: _Unchecked | None = None,
+) -> list[str]:
+    """Copy a local skill dir into dest without following links out of it.
+
+    Only files the scanner can read are copied (SCANNABLE_SUFFIXES, outside
+    SKIP_DIRS); scannable files over the per-file cap become sparse
+    placeholders so they are reported as on any other path. Links to
+    directories, dangling or looping links, and links that resolve outside
+    the skill folder are skipped and reported, as are special files and
+    unreadable entries. Links to regular files inside the folder are copied
+    as files. The copy stops at MAX_COPY_FILES / MAX_COPY_BYTES; anything
+    left unchecked, and any unreadable entry, adds a high-severity
+    "scan incomplete" finding so the verdict cannot read as Safe.
+    """
+    warnings_out: list[str] = []
+    ignore = shutil.ignore_patterns(*SKIP_DIRS)
+    src_resolved = Path(os.path.realpath(src))
+    own_tracker = unchecked is None
+    if unchecked is None:
+        unchecked = _Unchecked()
+    files = 0
+    total = 0
+    stopped = False
+    counted = 0
+
+    def on_error(exc: OSError) -> None:
+        name = getattr(exc, "filename", None)
+        try:
+            rel = Path(name).relative_to(src).as_posix() if name else ""
+        except ValueError:
+            rel = str(name or "")
+        findings_out.append(
+            _skipped_finding(
+                "ES-UNREADABLE-01",
+                rel,
+                "Entry could not be read and was not scanned.",
+                "Make the entry readable or remove it, then scan again.",
+            )
+        )
+        unchecked.add("unreadable entries")
+
+    for dirpath, dirnames, filenames in os.walk(
+        src, followlinks=False, onerror=on_error
+    ):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(src)
+        skipped = ignore(dirpath, dirnames + filenames)
+        dirnames[:] = sorted(d for d in dirnames if d not in skipped)
+
+        if stopped:
+            for name in filenames:
+                if name in skipped or (
+                    Path(name).suffix.lower() not in SCANNABLE_SUFFIXES
+                ):
+                    continue
+                unchecked.add("copy limit reached")
+                counted += 1
+            counted += len(dirnames)
+            if counted > _COUNT_BOUND:
+                unchecked.exact = False
+                break
+            continue
+
+        (dest / rel_dir).mkdir(parents=True, exist_ok=True)
+
+        for name in list(dirnames):
+            if (here / name).is_symlink():
+                dirnames.remove(name)
+                rel = (rel_dir / name).as_posix()
+                findings_out.append(_link_finding(rel, "points to a directory"))
+
+        for name in sorted(filenames):
+            if name in skipped:
+                continue
+            path = here / name
+            rel = (rel_dir / name).as_posix()
+            scannable = Path(name).suffix.lower() in SCANNABLE_SUFFIXES
+
+            try:
+                st = os.lstat(path)
+            except OSError:
+                on_error(OSError(0, "lstat failed", str(path)))
+                continue
+
+            real = str(path)
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = Path(os.path.realpath(path, strict=True))
+                    st = os.lstat(target)
+                except (OSError, RuntimeError):
+                    findings_out.append(
+                        _link_finding(rel, "target is missing, looping or unreadable")
+                    )
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    findings_out.append(
+                        _link_finding(rel, "target is missing or not a file")
+                    )
+                    continue
+                try:
+                    target.relative_to(src_resolved)
+                except ValueError:
+                    findings_out.append(
+                        _link_finding(rel, "target is outside the skill folder")
+                    )
+                    continue
+                real = str(target)
+            elif not stat.S_ISREG(st.st_mode):
+                findings_out.append(
+                    _skipped_finding(
+                        "ES-SPECIAL-FILE-01",
+                        rel,
+                        "Special file (pipe, socket or device) not opened or scanned.",
+                        "Remove the special file from the skill folder.",
+                    )
+                )
+                continue
+
+            if not scannable:
+                continue
+
+            oversize = st.st_size > DEFAULT_PER_FILE_BYTES
+            if not oversize and (
+                stopped
+                or files >= MAX_COPY_FILES
+                or total + st.st_size > MAX_COPY_BYTES
+            ):
+                if not stopped:
+                    warnings_out.append(
+                        "Aborted copy at the file/size limit; remaining files skipped."
+                    )
+                    stopped = True
+                unchecked.add("copy limit reached")
+                counted += 1
+                continue
+
+            target_path = dest / rel_dir / name
+            try:
+                size = _copy_regular(real, st, target_path)
+            except _PlaceholderError:
+                findings_out.append(_oversize_finding(rel, st.st_size))
+                if _counts_as_unchecked(rel):
+                    unchecked.add("files over the per-file size cap")
+                continue
+            except OSError:
+                on_error(OSError(0, "open failed", str(path)))
+                continue
+            if size is None:
+                target_path.unlink(missing_ok=True)
+                on_error(OSError(0, "file changed during scan", str(path)))
+                continue
+            if not oversize:
+                files += 1
+                total += size
+
+    if own_tracker and (found := unchecked.finding()):
+        findings_out.append(found)
+    return warnings_out
 
 
 def _resolve_source(
@@ -2082,6 +2429,8 @@ def _resolve_source(
     *,
     timeout_s: float,
     max_bytes: int,
+    findings_out: list[Finding] | None = None,
+    unchecked: _Unchecked | None = None,
 ) -> tuple[Path | None, list[str]]:
     """Materialize the skill into workspace/skill/. Returns (root, warnings)."""
     warnings_out: list[str] = []
@@ -2106,7 +2455,9 @@ def _resolve_source(
         except requests.RequestException as exc:
             warnings_out.append(f"GitHub fetch failed: {exc}")
             return None, warnings_out
-        _, extract_warnings = _safe_extract(archive_path, skill_dir, max_bytes)
+        _, extract_warnings = _safe_extract(
+            archive_path, skill_dir, max_bytes, unchecked
+        )
         warnings_out.extend(extract_warnings)
         children = [p for p in skill_dir.iterdir() if p.is_dir()]
         root = children[0] if len(children) == 1 else skill_dir
@@ -2133,7 +2484,7 @@ def _resolve_source(
         return None, warnings_out
 
     if p.is_file() and p.suffix.lower() == ".zip":
-        _, extract_warnings = _safe_extract(p, skill_dir, max_bytes)
+        _, extract_warnings = _safe_extract(p, skill_dir, max_bytes, unchecked)
         warnings_out.extend(extract_warnings)
         children = [c for c in skill_dir.iterdir() if c.is_dir()]
         root = children[0] if len(children) == 1 else skill_dir
@@ -2145,7 +2496,8 @@ def _resolve_source(
         return skill_dir, warnings_out
 
     if p.is_dir():
-        shutil.copytree(p, skill_dir, dirs_exist_ok=True, symlinks=False)
+        links = findings_out if findings_out is not None else []
+        warnings_out.extend(_copy_skill_dir(p, skill_dir, links, unchecked))
         return skill_dir, warnings_out
 
     warnings_out.append(f"Unsupported source shape: {p}")
@@ -2215,37 +2567,37 @@ def _iter_files(root: Path) -> Iterable[Path]:
 
 
 def _discover_files(
-    skill_root: Path, max_bytes: int
+    skill_root: Path, max_bytes: int, unchecked: _Unchecked | None = None
 ) -> tuple[list[tuple[str, Path]], int, list[Finding]]:
+    """Pick the files to scan, in sorted order.
+
+    A file over the per-file cap gets the info finding and counts as
+    unchecked (lock files excepted); a file that does not fit in max_bytes
+    only skips itself, so later smaller files are still read.
+    """
+    if unchecked is None:
+        unchecked = _Unchecked()
     files: list[tuple[str, Path]] = []
     bytes_used = 0
     oversize: list[Finding] = []
-    for path in _iter_files(skill_root):
-        rel = path.relative_to(skill_root).as_posix()
+    entries = sorted(
+        ((p.relative_to(skill_root).as_posix(), p) for p in _iter_files(skill_root)),
+        key=lambda e: e[0],
+    )
+    for rel, path in entries:
         try:
             size = path.stat().st_size
         except OSError:
+            unchecked.add("unreadable entries")
             continue
         if size > DEFAULT_PER_FILE_BYTES:
-            oversize.append(
-                Finding(
-                    id="ES-FILE-OVERSIZE-01",
-                    severity="info",
-                    category="scan_skipped",
-                    file=rel,
-                    line=0,
-                    message=(
-                        f"File skipped: {size} bytes exceeds per-file cap "
-                        f"({DEFAULT_PER_FILE_BYTES})."
-                    ),
-                    snippet="",
-                    source="static",
-                    suggested_fix="",
-                )
-            )
+            oversize.append(_oversize_finding(rel, size))
+            if _counts_as_unchecked(rel):
+                unchecked.add("files over the per-file size cap")
             continue
         if bytes_used + size > max_bytes:
-            break
+            unchecked.add("total size limit reached")
+            continue
         files.append((rel, path))
         bytes_used += size
     return files, bytes_used, oversize
@@ -2319,6 +2671,11 @@ def _rollup_suggested_fix(findings: list[Finding], llm_summary: str) -> str:
         )
     else:
         base = "No actionable issues detected."
+    if any(f.id == INCOMPLETE_FINDING_ID for f in findings):
+        base = (
+            f"{base}\nThe scan was incomplete: some files were not checked, "
+            "so do not treat this result as clean."
+        )
     if llm_summary:
         base = f"{base}\n{llm_summary}"
     return base
@@ -2380,12 +2737,19 @@ def scan_skill(
     started = time.monotonic()
     src_str = str(source)
     warnings_out: list[str] = []
+    link_findings: list[Finding] = []
+    unchecked = _Unchecked()
     log.debug("scan_skill start: source=%s llm=%s", src_str, llm)
 
     with tempfile.TemporaryDirectory(prefix="estes_") as tmp:
         workspace = Path(tmp)
         skill_root, resolve_warnings = _resolve_source(
-            source, workspace, timeout_s=timeout_s, max_bytes=max_bytes
+            source,
+            workspace,
+            timeout_s=timeout_s,
+            max_bytes=max_bytes,
+            findings_out=link_findings,
+            unchecked=unchecked,
         )
         warnings_out.extend(resolve_warnings)
 
@@ -2407,9 +2771,13 @@ def scan_skill(
             )
 
         manifest = _discover_manifest(skill_root)
-        files, bytes_used, oversize = _discover_files(skill_root, max_bytes)
+        files, bytes_used, oversize = _discover_files(
+            skill_root, max_bytes, unchecked
+        )
 
-        findings: list[Finding] = list(oversize)
+        findings: list[Finding] = [*link_findings, *oversize]
+        if incomplete := unchecked.finding():
+            findings.append(incomplete)
         for rel, path in files:
             findings.extend(_scan_static(path, rel))
             findings.extend(_scan_lightweight(path, rel))
