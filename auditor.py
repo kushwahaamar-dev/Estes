@@ -78,6 +78,8 @@ MANIFEST_NAMES = (
 
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_PER_FILE_BYTES = 500 * 1024
+MAX_COPY_FILES = 20_000
+MAX_COPY_BYTES = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 30.0
 
 IGNORE_DIRECTIVE_RE = re.compile(r"(?:#|//)\s*estes\s*:\s*ignore", re.IGNORECASE)
@@ -2076,12 +2078,90 @@ def _safe_extract(
     return total, warnings_out
 
 
+def _link_finding(rel: str, reason: str) -> Finding:
+    return Finding(
+        id="ES-SYMLINK-SKIP-01",
+        severity="warning",
+        category="scan_skipped",
+        file=rel,
+        line=0,
+        message=f"Symbolic link not followed: {reason}.",
+        snippet="",
+        source="static",
+        suggested_fix="Replace the link with the file it is meant to provide.",
+    )
+
+
+def _copy_skill_dir(
+    src: Path, dest: Path, findings_out: list[Finding]
+) -> list[str]:
+    """Copy a local skill dir into dest without following links out of it.
+
+    Links to directories, dangling links and links that resolve outside the
+    skill folder are skipped and reported. Links to regular files inside the
+    folder are copied as files. Copying stops at MAX_COPY_FILES / MAX_COPY_BYTES.
+    """
+    warnings_out: list[str] = []
+    ignore = shutil.ignore_patterns(*SKIP_DIRS)
+    src_resolved = src.resolve()
+    files = 0
+    total = 0
+
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(src)
+        skipped = ignore(dirpath, dirnames + filenames)
+        dirnames[:] = sorted(d for d in dirnames if d not in skipped)
+        (dest / rel_dir).mkdir(parents=True, exist_ok=True)
+
+        for name in list(dirnames):
+            if (here / name).is_symlink():
+                dirnames.remove(name)
+                rel = (rel_dir / name).as_posix()
+                findings_out.append(_link_finding(rel, "points to a directory"))
+
+        for name in sorted(filenames):
+            if name in skipped:
+                continue
+            path = here / name
+            rel = (rel_dir / name).as_posix()
+            if path.is_symlink():
+                target = path.resolve()
+                if not target.is_file():
+                    findings_out.append(
+                        _link_finding(rel, "target is missing or not a file")
+                    )
+                    continue
+                try:
+                    target.relative_to(src_resolved)
+                except ValueError:
+                    findings_out.append(
+                        _link_finding(rel, "target is outside the skill folder")
+                    )
+                    continue
+            elif not path.is_file():
+                continue
+
+            size = path.stat().st_size
+            if files >= MAX_COPY_FILES or total + size > MAX_COPY_BYTES:
+                warnings_out.append(
+                    "Aborted copy at the file/size limit; remaining files skipped."
+                )
+                return warnings_out
+            shutil.copy2(path, dest / rel_dir / name)
+            files += 1
+            total += size
+
+    return warnings_out
+
+
 def _resolve_source(
     source: str | Path,
     workspace: Path,
     *,
     timeout_s: float,
     max_bytes: int,
+    findings_out: list[Finding] | None = None,
 ) -> tuple[Path | None, list[str]]:
     """Materialize the skill into workspace/skill/. Returns (root, warnings)."""
     warnings_out: list[str] = []
@@ -2145,14 +2225,8 @@ def _resolve_source(
         return skill_dir, warnings_out
 
     if p.is_dir():
-        # Don't copy dirs _iter_files would skip anyway (node_modules, .git...).
-        shutil.copytree(
-            p,
-            skill_dir,
-            dirs_exist_ok=True,
-            symlinks=False,
-            ignore=shutil.ignore_patterns(*SKIP_DIRS),
-        )
+        links = findings_out if findings_out is not None else []
+        warnings_out.extend(_copy_skill_dir(p, skill_dir, links))
         return skill_dir, warnings_out
 
     warnings_out.append(f"Unsupported source shape: {p}")
@@ -2387,12 +2461,17 @@ def scan_skill(
     started = time.monotonic()
     src_str = str(source)
     warnings_out: list[str] = []
+    link_findings: list[Finding] = []
     log.debug("scan_skill start: source=%s llm=%s", src_str, llm)
 
     with tempfile.TemporaryDirectory(prefix="estes_") as tmp:
         workspace = Path(tmp)
         skill_root, resolve_warnings = _resolve_source(
-            source, workspace, timeout_s=timeout_s, max_bytes=max_bytes
+            source,
+            workspace,
+            timeout_s=timeout_s,
+            max_bytes=max_bytes,
+            findings_out=link_findings,
         )
         warnings_out.extend(resolve_warnings)
 
@@ -2416,7 +2495,7 @@ def scan_skill(
         manifest = _discover_manifest(skill_root)
         files, bytes_used, oversize = _discover_files(skill_root, max_bytes)
 
-        findings: list[Finding] = list(oversize)
+        findings: list[Finding] = [*link_findings, *oversize]
         for rel, path in files:
             findings.extend(_scan_static(path, rel))
             findings.extend(_scan_lightweight(path, rel))
