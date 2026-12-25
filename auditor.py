@@ -2145,7 +2145,14 @@ def _resolve_source(
         return skill_dir, warnings_out
 
     if p.is_dir():
-        shutil.copytree(p, skill_dir, dirs_exist_ok=True, symlinks=False)
+        # Don't copy dirs _iter_files would skip anyway (node_modules, .git...).
+        shutil.copytree(
+            p,
+            skill_dir,
+            dirs_exist_ok=True,
+            symlinks=False,
+            ignore=shutil.ignore_patterns(*SKIP_DIRS),
+        )
         return skill_dir, warnings_out
 
     warnings_out.append(f"Unsupported source shape: {p}")
